@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Build & run helper for the Claude Code dev sandbox. Wraps
+# `docker build` / `docker run` with the volume + env wiring needed
+# for git, gh, and Claude Code to share credentials with the host.
+#
+# Usage (run from the directory you want mounted as /workspace, or
+# pass it as CLAUDE_SANDBOX_MOUNT):
+#   ./claude-sandbox                 # interactive Claude
+#   ./claude-sandbox build           # rebuild the image
+#   ./claude-sandbox shell           # bash inside the sandbox
+#   ./claude-sandbox run -- <cmd>    # one-off command
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MOUNT_DIR="${CLAUDE_SANDBOX_MOUNT:-$PWD}"
+IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox:latest}"
+CONTAINER_NAME="${CLAUDE_SANDBOX_CONTAINER:-claude-sandbox}"
+
+# Where on the host to keep per-sandbox Claude state. Defaults to
+# the host's real ~/.claude so the user inherits their existing
+# login; override to a separate dir if you want clean isolation:
+#   CLAUDE_SANDBOX_CLAUDE_HOME=$HOME/.claude-sandbox ./claude-sandbox
+CLAUDE_HOME="${CLAUDE_SANDBOX_CLAUDE_HOME:-$HOME/.claude}"
+
+cmd_build() {
+    # Match the in-container `dev` user to the host's UID/GID so
+    # bind-mounted files stay writable on both sides. If the host
+    # invocation is running as root (e.g. via `sudo`), fall back to
+    # 1000 — useradd inside the image refuses to create UID 0 (it
+    # already exists as `root`) and Claude Code refuses to run with
+    # --dangerously-skip-permissions as root anyway.
+    local host_uid host_gid
+    host_uid="$(id -u)"
+    host_gid="$(id -g)"
+    if [ "$host_uid" -eq 0 ] || [ "$host_gid" -eq 0 ]; then
+        echo "warn: invoked as root (uid=$host_uid gid=$host_gid); building image with dev=1000:1000 instead." >&2
+        echo "warn: prefer running this script as a non-root user (use \`newgrp docker\` after install)." >&2
+        host_uid=1000
+        host_gid=1000
+    fi
+    docker build \
+        -f "$SCRIPT_DIR/Dockerfile" \
+        --build-arg USER_UID="$host_uid" \
+        --build-arg USER_GID="$host_gid" \
+        -t "$IMAGE" \
+        "$SCRIPT_DIR"
+}
+
+ensure_built() {
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        echo ">>> $IMAGE not present — building (one-off, ~10–20 min)…"
+        cmd_build
+    fi
+}
+
+# Build the docker run argv. Pulled into a function so
+# `shell` and `run` can share it.
+docker_run_args() {
+    local -a args=(
+        --rm -it
+        --name "$CONTAINER_NAME"
+        --hostname "claude-sandbox"
+        -v "$MOUNT_DIR":/workspace
+        -w /workspace
+    )
+
+    # Claude state — config + auth tokens.
+    if [ -d "$CLAUDE_HOME" ]; then
+        args+=( -v "$CLAUDE_HOME":/home/dev/.claude )
+    else
+        echo "warn: $CLAUDE_HOME does not exist on host; sandbox will start without prior Claude login" >&2
+        mkdir -p "$CLAUDE_HOME" || true
+        args+=( -v "$CLAUDE_HOME":/home/dev/.claude )
+    fi
+
+    # GitHub CLI config (hosts.yml holds the OAuth token).
+    if [ -d "$HOME/.config/gh" ]; then
+        args+=( -v "$HOME/.config/gh":/home/dev/.config/gh )
+    fi
+
+    # Git identity + safe.directory list.
+    if [ -f "$HOME/.gitconfig" ]; then
+        args+=( -v "$HOME/.gitconfig":/home/dev/.gitconfig:ro )
+    fi
+
+    # SSH keys (read-only) — for git push over ssh remotes.
+    if [ -d "$HOME/.ssh" ]; then
+        args+=( -v "$HOME/.ssh":/home/dev/.ssh:ro )
+    fi
+
+    # Pass through GITHUB_TOKEN if the host has one in env. Both gh
+    # and git pick it up; entrypoint.sh wires `gh auth setup-git`
+    # so pushes work over https without further prompts.
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        args+=( -e "GITHUB_TOKEN=$GITHUB_TOKEN" )
+    fi
+    if [ -n "${GH_TOKEN:-}" ]; then
+        args+=( -e "GH_TOKEN=$GH_TOKEN" )
+    fi
+
+    # Inherit the host's git author env if set (overrides .gitconfig).
+    for v in GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; do
+        if [ -n "${!v:-}" ]; then
+            args+=( -e "$v=${!v}" )
+        fi
+    done
+
+    printf '%s\n' "${args[@]}"
+}
+
+cmd_run() {
+    ensure_built
+    mapfile -t args < <(docker_run_args)
+    docker run "${args[@]}" "$IMAGE" "$@"
+}
+
+cmd_shell() {
+    ensure_built
+    mapfile -t args < <(docker_run_args)
+    docker run "${args[@]}" "$IMAGE" bash
+}
+
+case "${1:-}" in
+    build)        shift; cmd_build "$@" ;;
+    shell|bash)   shift; cmd_shell "$@" ;;
+    run)          shift; cmd_run "$@" ;;
+    "")           cmd_run ;;
+    -h|--help)
+        sed -n '2,12p' "$0"
+        ;;
+    *)
+        # Anything unrecognized is forwarded as the container CMD,
+        # so `./claude-sandbox make test` works.
+        cmd_run "$@"
+        ;;
+esac

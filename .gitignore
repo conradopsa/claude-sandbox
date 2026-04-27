@@ -1,0 +1,20 @@
+# Go build/module caches (created at runtime under the bind mount)
+.gocache/
+
+# Claude state — never commit auth tokens or session data
+.claude/
+.claude.json
+
+# Local env / secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~
